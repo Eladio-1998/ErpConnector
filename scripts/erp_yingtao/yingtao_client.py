@@ -624,7 +624,7 @@ class YingTaoClient:
                                 complete_retouch: bool = False, complete_select: bool = False) -> dict:
         """替代 onRequestCommitSelectionResult。item_list 结构：
           _id、consumption_type(1 保留 / 2 新增 / 3 删除 / 4 升级)、consumption_id(产品行 id)、
-          consumption_item_id(产品库 id)、consumption_name、old_consumption_id、
+          consumption_item_id(产品库 id，新增 / 升级时须在樱桃云产品目录里)、consumption_name、old_consumption_id、
           consumption_page_count、consumption_sheets_count、consumption_photo_data[{photo_name, photo_mark}]
         upgrade_mode：replace = 先删后增（不产生二销、不欠款，与主程序现有的升级处理一致）；
                       native = 二销 + consum-item/up，需要 second_sale={staff_id, amount}，会产生欠款。
@@ -655,6 +655,10 @@ class YingTaoClient:
         upgrade_old_ids = {str(it.get("old_consumption_id")) for it in item_list
                            if int(it.get("consumption_type", SYNC_RETAIN)) == SYNC_UPGRADE}
         removed: set[str] = set()
+        # 主程序可能带来其他软件产品库的产品 id，拿去 product/info 樱桃云直接 HTTP 500，先按产品目录核对
+        new_product_ids = {str(it.get("consumption_item_id") or "").strip() for it in item_list
+                           if int(it.get("consumption_type", SYNC_RETAIN)) in (SYNC_ADD, SYNC_UPGRADE)} - {""}
+        catalog_ids = {str(p.get("id")) for p in self.list_products() or []} if new_product_ids else set()
 
         def consum_of(item_id: str) -> str:
             p = products_by_id.get(str(item_id))
@@ -668,10 +672,12 @@ class YingTaoClient:
             entry: dict[str, Any] = {"_id": it.get("_id"), "consumption_type": kind, "success": False,
                                      "consum_item_id": None, "missing_photos": [], "error": ""}
             result["items"].append(entry)
-            if kind in (SYNC_ADD, SYNC_UPGRADE) and not str(it.get("consumption_item_id") or "").strip():
-                # 主程序里没关联樱桃云产品（如从其他系统带来的产品），不知道往樱桃云加哪个，整行不写
+            product_id = str(it.get("consumption_item_id") or "").strip()
+            if kind in (SYNC_ADD, SYNC_UPGRADE) and product_id not in catalog_ids:
+                # 主程序里没关联樱桃云产品，或带的不是樱桃云产品，不知道往樱桃云加哪个，整行不写
                 name = str(it.get("consumption_name") or "").strip() or "未命名产品"
-                entry["error"] = f"「{name}」没有关联樱桃云产品，未写入樱桃云，请为它选择樱桃云产品后重新提交"
+                reason = f"关联的产品（id {product_id}）在樱桃云产品目录里找不到" if product_id else "没有关联樱桃云产品"
+                entry["error"] = f"「{name}」{reason}，未写入樱桃云，请为它选择樱桃云产品后重新提交"
                 continue
             try:
                 if kind == SYNC_DELETE:
