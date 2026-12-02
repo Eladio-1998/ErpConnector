@@ -350,7 +350,11 @@ class ConnectorTest(unittest.TestCase):
                  {"consumption_type": yc.SYNC_DELETE, "consumption_name": "已删除"}]
         self.assertEqual(conn._compose_select_note("  ", {"address": " ", "name": "x"}, items),
                          "——选片内容——\n相框：a.jpg、a.jpg\n共 1 张")
-        self.assertEqual(conn._compose_select_note("要求", {"address": "某地"}, []), "要求\n收货地址：某地")
+        note = conn._compose_select_note("要求", {"address": "某地"}, [])
+        self.assertEqual(note, "要求\n收货地址：某地\n——选片内容——\n共 0 张")
+        # 再提交时认得出上次的地址行，不叠加
+        self.assertEqual(conn._compose_select_note(note, {"address": "某地"}, []), note)
+        self.assertEqual(conn._compose_select_note(note, None, []), "要求")
 
     def test_commit_upgrade_with_delete_of_old(self):
         """主程序樱桃云升级的真实形态：删除旧产品 + 升级新产品（old_consumption_id=旧产品）"""
@@ -426,6 +430,52 @@ class ConnectorTest(unittest.TestCase):
         fake = self.clients[0]
         # 升级失败时旧产品不能被删
         self.assertEqual([i["id"] for i in fake.items], ["100001", "100002", res[2]["consumption_id"]])
+
+    def test_commit_product_not_in_catalog(self):
+        """新增 / 升级带的产品 id 不在樱桃云产品目录里（如其他软件产品库的 id）：该行报中文原因，不去查 product/info"""
+        self.login()
+        fake = self.clients[0]
+        item_list = [
+            {"_id": 1, "consumption_type": yc.SYNC_ADD, "consumption_id": 0, "consumption_item_id": 2011,
+             "consumption_name": "", "consumption_page_count": 3},
+            {"_id": 2, "consumption_type": yc.SYNC_UPGRADE, "consumption_id": 0, "consumption_item_id": 2011,
+             "consumption_name": "外部相册", "old_consumption_id": 100001},
+            {"_id": 3, "consumption_type": yc.SYNC_ADD, "consumption_id": 0, "consumption_item_id": 800001,
+             "consumption_name": "16寸测试放大"},
+        ]
+        v = self.call("requestCommitSelectionResult", {"order_no": "XX0000000001", "item_list": item_list})
+        res = v["meta"]["commit_selection_result"]
+        self.assertEqual([r["success"] for r in res], [False, False, True], res)
+        self.assertEqual(res[0]["err_msg"], "「未命名产品」关联的产品（id 2011）在樱桃云产品目录里找不到，"
+                                            "未写入樱桃云，请为它选择樱桃云产品后重新提交")
+        self.assertIn("「外部相册」关联的产品（id 2011）", res[1]["err_msg"])
+        self.assertEqual([str(c[2]["id"]) for c in fake.calls if c[1] == "/order/v1/product/info"], ["800001"])
+        self.assertEqual([i["id"] for i in fake.items], ["100001", "100002", res[2]["consumption_id"]])
+        # 没有新增 / 升级时不取产品目录
+        fake.calls.clear()
+        self.call("requestCommitSelectionResult",
+                  {"order_no": "XX0000000001", "item_list": [{"_id": 1, "consumption_type": yc.SYNC_RETAIN,
+                                                              "consumption_id": 100002}]})
+        self.assertNotIn("/order/v1/product/list", [c[1] for c in fake.calls])
+
+    def test_compose_select_note_replaces_previous(self):
+        """主程序传回的备注里带着以前提交写的收货地址和选片内容：去掉后重写，不叠加；手填内容保留"""
+        items = [{"consumption_type": yc.SYNC_ADD, "consumption_name": "相框", "consumption_page_count": 1,
+                  "consumption_photo_data": [{"photo_name": "b.jpg"}]}]
+        new_block = "——选片内容——\n相框（1P）：b.jpg\n共 1 张"
+        stacked = ("备注客户要求\n——选片内容——\n方10（6P）：a.png\n共 6 张\n"
+                   "——选片内容——\n未命名产品（3P）：c.jpg\n共 11 张")
+        self.assertEqual(conn._compose_select_note(stacked, None, items), "备注客户要求\n" + new_block)
+        # 地址行一起去掉；选片内容之后补写的手填内容保留
+        previous = "要求\n收货地址：旧地址（张三）\n——选片内容——\n相框：a.jpg\n共 1 张\n后来补的"
+        self.assertEqual(conn._compose_select_note(previous, {"address": "新地址"}, items),
+                         "要求\n后来补的\n收货地址：新地址\n" + new_block)
+        # 只有上次的内容 / 上次因超长被截断（没有「共 N 张」）
+        self.assertEqual(conn._compose_select_note("——选片内容——\n相框：a.jpg\n共 1 张", None, items), new_block)
+        self.assertEqual(conn._compose_select_note("手填\n——选片内容——\n相框：a.jp", None, items),
+                         "手填\n" + new_block)
+        # 手填内容里单独写的地址不受影响
+        self.assertEqual(conn._compose_select_note("收货地址：自取", None, []), "收货地址：自取")
 
     def expire_token(self, seconds_left=60):
         self.c.client.token = fake_jwt(time.time() + seconds_left)

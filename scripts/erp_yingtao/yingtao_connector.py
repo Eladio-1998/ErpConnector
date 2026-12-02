@@ -21,6 +21,7 @@ import base64
 import datetime as _dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -32,7 +33,7 @@ from yingtao_client import (CODE_ARREARS, CODE_RATE_LIMITED, PROCESS_SELECT, SYN
                             YingTaoClient, YingTaoError)
 
 PROTOCOL_VERSION = 1
-CONNECTOR_VERSION = "0.4.0"
+CONNECTOR_VERSION = "0.4.1"
 DISPLAY_NAME = "樱桃云"
 # 主程序 ERP 列表里显示的图标（与服务端下发的樱桃云 logo 相同，96×96 PNG）；打包时随 --add-data 放进程序目录
 ICON_FILE = "yingtao_icon.png"
@@ -52,6 +53,9 @@ RELOGIN_MARGIN = 600          # token 剩余不到这么多秒就用保存的密
 RETRY_AFTER_RELOGIN = frozenset({"getShopList", "requestLoginStatusList", "getSpUpImgOrderInfo",
                                  "getOrderConsumptionContentInfo", "getGoodsCategory", "getGoodsList"})
 SELECT_NOTE_MAX_BYTES = 65535  # 选片备注是 TEXT 字段，测试单实测超过即 HTTP 500
+SELECT_NOTE_MARK = "——选片内容——"
+SELECT_NOTE_ADDRESS = "收货地址："
+SELECT_NOTE_TOTAL_RE = re.compile(r"共 \d+ 张")
 CATALOG_TTL = 600             # 产品目录缓存秒数
 UNCATEGORIZED_ID = "0"
 UNCATEGORIZED_NAME = "未分类"
@@ -584,12 +588,13 @@ def _compose_select_note(remark: str, delivery: dict | None, item_list: list[dic
     每次提交整段重写，重复提交不会叠加。delivery 由主程序按取件方式决定是否带：{address, name, phone}
     选片备注最多 SELECT_NOTE_MAX_BYTES 字节，超了樱桃云整条拒收，所以超长时从末尾按整行去掉产品并注明。"""
     parts = []
+    remark = _strip_generated_note(remark)
     if remark.strip():
         parts.append(remark.strip())
     address = str((delivery or {}).get("address") or "").strip()
     if address:
         receiver = " ".join(str((delivery or {}).get(k) or "").strip() for k in ("name", "phone")).strip()
-        parts.append(f"收货地址：{address}" + (f"（{receiver}）" if receiver else ""))
+        parts.append(f"{SELECT_NOTE_ADDRESS}{address}" + (f"（{receiver}）" if receiver else ""))
     lines, photos = [], []
     for it in item_list:
         if int(it.get("consumption_type", SYNC_RETAIN)) == SYNC_DELETE:
@@ -601,16 +606,33 @@ def _compose_select_note(remark: str, delivery: dict | None, item_list: list[dic
         photos.extend(names)
         lines.append(f"{name}" + (f"（{pn}P）" if pn > 0 else "") + "：" + ("、".join(names) or "无照片"))
     head = "\n".join(parts)
-    if not lines:
+    # 有收货地址时没有产品也写标记，下次提交才认得出这行地址是连接器写的
+    if not lines and not address:
         return _clip_utf8(head, SELECT_NOTE_MAX_BYTES)
     total = f"共 {len(dict.fromkeys(photos))} 张"
     kept = len(lines)
     while True:
         body = lines[:kept] + ([f"……另有 {len(lines) - kept} 个产品超出樱桃云备注长度未列出"] if kept < len(lines) else [])
-        note = "\n".join(([head] if head else []) + ["——选片内容——", *body, total])
+        note = "\n".join(([head] if head else []) + [SELECT_NOTE_MARK, *body, total])
         if len(note.encode("utf-8")) <= SELECT_NOTE_MAX_BYTES or kept == 0:
             return _clip_utf8(note, SELECT_NOTE_MAX_BYTES)
         kept -= 1
+
+
+def _strip_generated_note(remark: str) -> str:
+    """去掉以前提交时连接器写进选片备注的内容：收货地址行 +「——选片内容——」到「共 N 张」（被截断的到末尾）。
+    主程序把订单当前的选片备注当手填内容传回来，不去掉的话每提交一次就多一段。"""
+    lines = remark.split("\n")
+    while True:
+        stripped = [line.strip() for line in lines]
+        if SELECT_NOTE_MARK not in stripped:
+            return "\n".join(lines)
+        start = stripped.index(SELECT_NOTE_MARK)
+        end = next((i for i in range(start + 1, len(lines)) if SELECT_NOTE_TOTAL_RE.fullmatch(stripped[i])),
+                   len(lines) - 1)
+        if start > 0 and stripped[start - 1].startswith(SELECT_NOTE_ADDRESS):
+            start -= 1
+        del lines[start:end + 1]
 
 
 def _clip_utf8(text: str, max_bytes: int) -> str:
