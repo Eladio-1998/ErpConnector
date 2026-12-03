@@ -54,6 +54,8 @@ class FakeClient(yc.YingTaoClient):
         self.login_error = ""      # 登录接口返回的错误码，如 http_403 模拟网关拦截
         self.order_process = "40"  # 测试单当前流程
         self.complete_error = ""   # 完成流程接口返回的错误码
+        self.stores = [{"id": "2001", "name": "测试门店"}]
+        self.stores_error = ""     # 门店列表接口返回的错误码
 
     def request(self, method, path, *, query=None, form=None, auth=True, raw=False):
         if self.network_down:
@@ -78,13 +80,17 @@ class FakeClient(yc.YingTaoClient):
             return {"YT_TOKEN": fake_jwt(time.time() + 5 * 3600),
                     "staffInfo": {"uid": "u1", "name": "测试员工", "brand_id": f["brand_id"], "store_id": "2001"}}
         if path == "/os/v1/store/list":
-            return [{"id": "2001", "name": "测试门店"}]
+            if self.stores_error:
+                raise yc.YingTaoError(path, self.stores_error, "门店列表出错")
+            return [dict(s) for s in self.stores]
         if path == "/order/v1/order/list":
             orders = [{"id": "500001", "order_id": "BM0000000001", "name": "测试", "mobile": "13800000000",
+                       "store_id": "2002",
                        "process": self.order_process, "process_40_at": "2026-09-01 10:00", "process_40_note": "备注", "note": "订单备注",
                        "member_id": "400001", "user_id": "600001",
                        "complete_40_at": None},
                       {"id": "500002", "order_id": "BM0000000002", "name": "甲", "mobile": "13900000000",
+                       "store_id": "2009",
                        "process": "30", "process_40_at": "2026-10-01 10:00", "complete_40_at": None}]
             kw = f.get("keyword")
             return {"orders": [o for o in orders if not kw or o["order_id"] == kw], "meta": {"total": 2}}
@@ -233,7 +239,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(rows["BM0000000002"]["is_xs_xuanban"], conn.SEL_NON_SELECTABLE)
         self.assertEqual(rows["BM0000000001"]["mission_note"], "备注")
         self.assertEqual(v["meta"]["total"], 2)
-        form = self.clients[0].calls[-1][2]
+        form = next(f for _, path, f in reversed(self.clients[0].calls) if path == "/order/v1/order/list")
         self.assertEqual((form["start_time"], form["end_time"]), ("2026-08-01", "2026-12-31"))
 
         products = self.call("getOrderConsumptionContentInfo", {"order_no": "BM0000000001", "current_fc": ""})
@@ -247,6 +253,48 @@ class ConnectorTest(unittest.TestCase):
         goods = {g["id"]: g for g in self.call("getGoodsList")["data"]}
         self.assertEqual(goods["9"]["category_name"], "未分类")
         self.assertEqual((goods["800001"]["width"], goods["800001"]["height"]), (30.0, 40.0))
+
+    def test_order_list_store_names(self):
+        """订单行带订单自己的门店，不是登录时选的门店；门店列表缓存，取不到时门店名留空。"""
+        self.login()
+        client = self.c.client
+        client.stores = [{"id": "2001", "name": "测试门店"}, {"id": "2002", "name": "第二门店"}]
+
+        def orders():
+            v = self.call("getSpUpImgOrderInfo", {"keywords": "", "page": 1, "page_size": 10})
+            self.assertEqual(v["code"], 0)
+            return {r["order_no"]: (r["store_id"], r["store_name"]) for r in v["data"]}
+
+        def store_list_calls():
+            return sum(1 for _, path, _ in client.calls if path == "/os/v1/store/list")
+
+        self.assertEqual(orders(), {"BM0000000001": ("2002", "第二门店"), "BM0000000002": ("2009", "")})
+        self.assertEqual(store_list_calls(), 1)
+        # 没见过的门店 id 不会每次查订单都重取门店列表
+        client.stores.append({"id": "2009", "name": "新门店"})
+        self.assertEqual(orders()["BM0000000002"], ("2009", ""))
+        self.assertEqual(store_list_calls(), 1)
+        # 缓存超过 CATALOG_TTL 后遇到没见过的门店 id 再取一次
+        self.c._stores = (self.c._stores[0] - conn.CATALOG_TTL, self.c._stores[1])
+        self.assertEqual(orders()["BM0000000002"], ("2009", "新门店"))
+        self.assertEqual(store_list_calls(), 2)
+        # 门店列表取不到：订单照常返回，没有旧缓存时门店名留空，CATALOG_TTL 内不再重取
+        self.c._stores = None
+        client.stores_error = "500"
+        self.assertEqual(orders(), {"BM0000000001": ("2002", ""), "BM0000000002": ("2009", "")})
+        self.assertEqual(store_list_calls(), 3)
+        client.stores_error = ""
+        self.assertEqual(orders()["BM0000000001"], ("2002", ""))
+        self.assertEqual(store_list_calls(), 3)
+        # 有旧缓存时取失败沿用旧门店名
+        self.c._stores = (self.c._stores[0] - conn.CATALOG_TTL, {"2002": "第二门店"})
+        client.stores_error = "500"
+        self.assertEqual(orders(), {"BM0000000001": ("2002", "第二门店"), "BM0000000002": ("2009", "")})
+        self.assertEqual(store_list_calls(), 4)
+        # 重新登录后缓存清空
+        client.stores_error = ""
+        self.login()
+        self.assertIsNone(self.c._stores)
 
     def test_resolve_oid_without_listing(self):
         self.login()

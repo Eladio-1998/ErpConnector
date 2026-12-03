@@ -33,7 +33,7 @@ from yingtao_client import (CODE_ARREARS, CODE_RATE_LIMITED, PROCESS_SELECT, SYN
                             YingTaoClient, YingTaoError)
 
 PROTOCOL_VERSION = 1
-CONNECTOR_VERSION = "0.4.1"
+CONNECTOR_VERSION = "0.4.2"
 DISPLAY_NAME = "樱桃云"
 # 主程序 ERP 列表里显示的图标（与服务端下发的樱桃云 logo 相同，96×96 PNG）；打包时随 --add-data 放进程序目录
 ICON_FILE = "yingtao_icon.png"
@@ -159,6 +159,7 @@ class Connector:
         self.client.token = self.session.data.get("token")
         self._pending: dict[str, Any] = {}      # {account, password, brands, at}
         self._catalog: tuple[float, list[dict]] | None = None
+        self._stores: tuple[float, dict[str, str]] | None = None   # 门店 id → 名称，订单行补门店名用
         self.methods: dict[str, Callable[[dict], dict]] = {
             "hello": self.hello,
             "shutdown": self.shutdown,
@@ -350,6 +351,7 @@ class Connector:
         self.session.save()
         self._pending = {}
         self._catalog = None
+        self._stores = None
         key = self._credential_key()
         if old_key and old_key != key:
             self.credentials.delete(old_key)   # 换账号 / 品牌登录：旧账号的密码不再留着
@@ -389,6 +391,7 @@ class Connector:
         self.client = self.client_factory()
         self._pending = {}
         self._catalog = None
+        self._stores = None
         return ok()
 
     # ------------------------------------------------------------------ 订单
@@ -408,6 +411,7 @@ class Connector:
         data = self.client.list_orders(start, end, keyword=keyword, page=page, page_size=page_size)
         orders = (data or {}).get("orders") or []
         rows = [self._order_row(o) for o in orders]
+        self._fill_store_names(rows)
         for o in orders:
             if o.get("order_id") and o.get("id"):
                 self.session.order_oid[str(o["order_id"])] = str(o["id"])
@@ -434,7 +438,27 @@ class Connector:
             "mission_time": o.get("process_40_at") or "", "mission_note": o.get("process_40_note") or "",
             "photo_date": o.get("process_20_at") or "", "yt_process": process,
             "yt_complete_40_at": o.get("complete_40_at") or "",
+            "store_id": str(o.get("store_id") or ""), "store_name": "",
         }
+
+    def _fill_store_names(self, rows: list[dict]) -> None:
+        """订单列表只有订单所属门店的 id，按门店列表补上门店名。门店列表缓存，遇到没见过的门店
+        id 时最多每 CATALOG_TTL 秒重取一次；取失败时沿用旧缓存（没有就门店名留空），同样等
+        CATALOG_TTL 后再重取，免得樱桃云限流时每次查订单都多等一轮。不影响订单查询。"""
+        ids = {r["store_id"] for r in rows} - {""}
+        if not ids:
+            return
+        stale = self._stores is None or (not ids <= self._stores[1].keys()
+                                         and time.monotonic() - self._stores[0] >= CATALOG_TTL)
+        if stale:
+            names = self._stores[1] if self._stores else {}
+            try:
+                names = {str(s.get("id")): str(s.get("name") or "") for s in self.client.list_stores() or []}
+            except (YingTaoError, OSError, ValueError) as e:
+                log(f"取门店列表失败，{CATALOG_TTL // 60} 分钟内不再重取：{e}")
+            self._stores = (time.monotonic(), names)
+        for r in rows:
+            r["store_name"] = self._stores[1].get(r["store_id"], "")
 
     def _resolve_oid(self, order_no: str) -> str:
         oid = self.session.order_oid.get(order_no)
