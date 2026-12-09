@@ -33,7 +33,7 @@ from yingtao_client import (CODE_ARREARS, CODE_RATE_LIMITED, PROCESS_SELECT, SYN
                             YingTaoClient, YingTaoError)
 
 PROTOCOL_VERSION = 1
-CONNECTOR_VERSION = "0.4.2"
+CONNECTOR_VERSION = "0.4.3"
 DISPLAY_NAME = "樱桃云"
 # 主程序 ERP 列表里显示的图标（与服务端下发的樱桃云 logo 相同，96×96 PNG）；打包时随 --add-data 放进程序目录
 ICON_FILE = "yingtao_icon.png"
@@ -398,7 +398,8 @@ class Connector:
 
     def get_order_list(self, params: dict) -> dict:
         """≈ onGetSpUpImgOrderInfo。入参沿用主程序：keywords / order_no / W_phone、start_day、end_day
-        (yyyyMMdd)、page、page_size。有关键词时放宽日期：樱桃云按选片时间过滤，范围外的订单搜不到。"""
+        (yyyyMMdd)、page、page_size。有关键词时放宽日期：樱桃云按选片时间过滤，范围外的订单搜不到；
+        选片页签里搜不到时改用顶部搜索（见 _search_orders）。"""
         if (err := self._require_login()):
             return err
         keyword = next((str(params.get(k)).strip() for k in ("order_no", "W_phone", "keywords")
@@ -410,14 +411,17 @@ class Connector:
         page, page_size = int(params.get("page") or 1), int(params.get("page_size") or 20)
         data = self.client.list_orders(start, end, keyword=keyword, page=page, page_size=page_size)
         orders = (data or {}).get("orders") or []
+        meta_src = (data or {}).get("meta") or {}
+        total = meta_src.get("total", (data or {}).get("total", len(orders)))
+        if keyword and not orders:
+            found = self._search_orders(keyword)
+            orders, total = found[(page - 1) * page_size:page * page_size], len(found)
         rows = [self._order_row(o) for o in orders]
         self._fill_store_names(rows)
         for o in orders:
             if o.get("order_id") and o.get("id"):
                 self.session.order_oid[str(o["order_id"])] = str(o["id"])
         self.session.save()
-        meta_src = (data or {}).get("meta") or {}
-        total = meta_src.get("total", (data or {}).get("total", len(rows)))
         return ok(rows, {"total": int(_num(total)), "page": page, "page_size": page_size})
 
     @staticmethod
@@ -460,6 +464,13 @@ class Connector:
         for r in rows:
             r["store_name"] = self._stores[1].get(r["store_id"], "")
 
+    def _search_orders(self, keyword: str) -> list[dict]:
+        """网页顶部搜索（search-mobile）里的订单行。选片页签按选片时间筛，还没排选片的订单（如还在摄化、初修）
+        在那里搜不到，顶部搜索不受流程限制。它返回的手机号是打码的、不带选片备注，所以只在选片页签搜不到时用；
+        按手机号搜时还会混进客户（会员）行，那些没有订单号，跳过。"""
+        rows = self.client.search_by_mobile(keyword)
+        return [o for o in rows if isinstance(o, dict) and o.get("order_id")] if isinstance(rows, list) else []
+
     def _resolve_oid(self, order_no: str) -> str:
         oid = self.session.order_oid.get(order_no)
         if oid:
@@ -467,11 +478,14 @@ class Connector:
         today = _dt.date.today()
         data = self.client.list_orders("2015-01-01", (today + _dt.timedelta(days=730)).isoformat(),
                                        keyword=order_no, page=1, page_size=20)
-        for o in (data or {}).get("orders") or []:
-            if str(o.get("order_id")) == order_no:
-                self.session.order_oid[order_no] = str(o["id"])
-                self.session.save()
-                return str(o["id"])
+        orders = (data or {}).get("orders") or []
+        match = next((o for o in orders if str(o.get("order_id")) == order_no), None)
+        if match is None:
+            match = next((o for o in self._search_orders(order_no) if str(o.get("order_id")) == order_no), None)
+        if match:
+            self.session.order_oid[order_no] = str(match["id"])
+            self.session.save()
+            return str(match["id"])
         raise YingTaoError("/order/v1/order/list", "order_not_found", f"樱桃云里找不到订单 {order_no}")
 
     # ------------------------------------------------------------------ 订单产品 / 产品目录
@@ -554,7 +568,15 @@ class Connector:
         item_list = params.get("item_list") or []
         if not order_no:
             return fail(CODE_FAIL, "缺少订单号")
-        oid = self._resolve_oid(order_no)
+        # 选片备注、快件地址、初修完成都以选片页签里的订单行为底稿；订单不在那里（还没排选片）时整单拒绝，
+        # 不能产品写进去了备注却写不进
+        row = self.client.find_order_row(order_no)
+        if row is None:
+            return fail(CODE_FAIL, f"樱桃云的选片订单里找不到订单 {order_no}，可能还没排选片，"
+                                   "请先在樱桃云把订单推进到选片再提交")
+        oid = str(row["id"])
+        self.session.order_oid[order_no] = oid
+        self.session.save()
         cfg = self.config
         remark = params.get("remark")
         delivery = params.get("delivery")

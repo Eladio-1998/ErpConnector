@@ -506,11 +506,15 @@ class YingTaoClient:
         self.post("/order/v1/flw/edit-remark",
                   {"id": product_item_id, "type": "product", "remark": remark, "editor": ""})
 
-    def _order_row(self, order_id: str, api: str) -> dict:
-        """订单列表里的那一行（note-edit 的底稿，也带 member_id / user_id）"""
+    def find_order_row(self, order_id: str) -> dict | None:
+        """选片页签（order/list）里的那一行，没有时返回 None；还没排选片的订单（如在摄化、初修）不在里面"""
         rows = (self.list_orders("2015-01-01", (_dt.date.today() + _dt.timedelta(days=730)).isoformat(),
                                  keyword=order_id) or {}).get("orders") or []
-        row = next((o for o in rows if o.get("order_id") == order_id), None)
+        return next((o for o in rows if o.get("order_id") == order_id), None)
+
+    def _order_row(self, order_id: str, api: str) -> dict:
+        """订单列表里的那一行（note-edit 的底稿，也带 member_id / user_id）"""
+        row = self.find_order_row(order_id)
         if row is None:
             raise YingTaoError(api, "order_not_found", f"订单列表里找不到 {order_id}")
         return row

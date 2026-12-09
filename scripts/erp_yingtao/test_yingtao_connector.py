@@ -94,6 +94,18 @@ class FakeClient(yc.YingTaoClient):
                        "process": "30", "process_40_at": "2026-10-01 10:00", "complete_40_at": None}]
             kw = f.get("keyword")
             return {"orders": [o for o in orders if not kw or o["order_id"] == kw], "meta": {"total": 2}}
+        if path == "/order/v1/order/search-mobile":
+            # 顶部搜索：按订单号只返回订单行；按手机号混着客户（会员）行；手机号打码、不带选片备注。
+            # XX0000000003 还没排选片（在初修），选片页签里搜不到
+            member = {"member_id": "400003", "name": "乙", "order_num": 1}
+            order = {"id": "500003", "order_id": "XX0000000003", "name": "乙", "mobile": "137****0000",
+                     "baby_name": "", "store_id": "2002", "process": "30", "process_20_at": "2026-09-01 09:00",
+                     "process_40_at": "", "complete_40_at": None}
+            if q.get("keyword") == "XX0000000003":
+                return [order]
+            if q.get("keyword") == "13700000000":
+                return [member, order]
+            return []
         if path == "/order/v1/flw/get-products-info":
             return [dict(i) for i in self.items]
         if path == "/order/v1/consumption/new-list":
@@ -302,6 +314,49 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(v["code"], 0)
         self.assertEqual(self.c.session.order_oid["XX0000000001"], "500001")
         self.assertEqual(self.call("getOrderConsumptionContentInfo", {"order_no": "NOPE"})["code"], conn.CODE_FAIL)
+
+    def test_order_search_falls_back_to_top_search(self):
+        """选片页签搜不到（还没排选片）时改用顶部搜索；只取订单行，选片页签搜得到时不调顶部搜索。"""
+        self.login()
+        client = self.c.client
+        client.stores = [{"id": "2002", "name": "第二门店"}]
+
+        def search_calls():
+            return sum(1 for _, path, _ in client.calls if path == "/order/v1/order/search-mobile")
+
+        v = self.call("getSpUpImgOrderInfo", {"keywords": "XX0000000001", "page": 1, "page_size": 10})
+        self.assertEqual([r["order_no"] for r in v["data"]], ["XX0000000001"])
+        self.assertEqual(v["data"][0]["mission_note"], "备注")
+        self.assertEqual(search_calls(), 0)
+
+        v = self.call("getSpUpImgOrderInfo", {"keywords": "XX0000000003", "page": 1, "page_size": 10})
+        self.assertEqual(v["code"], 0)
+        self.assertEqual(v["meta"]["total"], 1)
+        row = v["data"][0]
+        self.assertEqual((row["order_no"], row["oid"], row["store_name"]), ("XX0000000003", "500003", "第二门店"))
+        self.assertEqual((row["mission_time"], row["mission_note"]), ("", ""))
+        self.assertEqual(row["is_xs_xuanban"], conn.SEL_NON_SELECTABLE)
+        self.assertEqual(self.c.session.order_oid["XX0000000003"], "500003")
+
+        # 按手机号搜：客户（会员）行没有订单号，不返回
+        v = self.call("getSpUpImgOrderInfo", {"W_phone": "13700000000"})
+        self.assertEqual([r["order_no"] for r in v["data"]], ["XX0000000003"])
+        v = self.call("getSpUpImgOrderInfo", {"keywords": "NOPE"})
+        self.assertEqual((v["code"], v["data"], v["meta"]["total"]), (0, [], 0))
+
+        # 没查过列表、直接拉产品时，按订单号找内部 id 也走顶部搜索兜底
+        self.c.session.order_oid.clear()
+        self.assertEqual(self.call("getOrderConsumptionContentInfo", {"order_no": "XX0000000003"})["code"], 0)
+        self.assertEqual(self.c.session.order_oid["XX0000000003"], "500003")
+
+        # 提交不走顶部搜索：不在选片页签的订单整单拒绝，oid 已缓存也一样，什么都不写
+        client.calls.clear()
+        v = self.call("requestCommitSelectionResult", {"order_no": "XX0000000003", "item_list": [
+            {"_id": 1, "consumption_type": yc.SYNC_ADD, "consumption_id": 0, "consumption_item_id": 800001,
+             "consumption_name": "16寸测试放大", "consumption_photo_data": []}]})
+        self.assertEqual(v["code"], conn.CODE_FAIL)
+        self.assertIn("还没排选片", v["error"])
+        self.assertEqual([p for m, p, _ in client.calls if m == "POST" and p != "/order/v1/order/list"], [])
 
     def test_commit_selection_result(self):
         self.login()
